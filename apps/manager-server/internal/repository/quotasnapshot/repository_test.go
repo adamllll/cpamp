@@ -116,6 +116,12 @@ func TestCodexCandidateSeeksMatchDeferredReader(t *testing.T) {
 				ModelScopeKind: "all", BoundaryAccuracy: "unknown", Source: source,
 			}}, nil)
 	}
+	// Unassigned observations cannot be candidates. Legacy snapshots without
+	// an observation must still be ranked, even without a window ID.
+	if _, err := db.Exec(`update account_quota_snapshots set logical_window_id = null
+		where source_observation_id = '2'`); err != nil {
+		t.Fatal(err)
+	}
 	read := func() [][]model.AccountQuotaSnapshot {
 		t.Helper()
 		var result [][]model.AccountQuotaSnapshot
@@ -142,10 +148,22 @@ func TestCodexCandidateSeeksMatchDeferredReader(t *testing.T) {
 	if err := sqliterepo.PrepareSingleDerivedIndex(ctx, db, quotasnapshot.CandidateIndexName); err != nil {
 		t.Fatal(err)
 	}
+	var excluded int
+	if err := db.QueryRow(`select (select count(*) from account_quota_snapshots) - sum(ncell)
+		from dbstat where name = ?`, quotasnapshot.CandidateIndexName).Scan(&excluded); err != nil {
+		t.Fatal(err)
+	}
+	if excluded != 1 {
+		t.Fatalf("excluded snapshots = %d, want only the unassigned observation", excluded)
+	}
 	for i, got := range read() {
 		if !reflect.DeepEqual(got, want[i]) {
 			t.Fatalf("case %d: indexed candidates differ from deferred reader: got %+v, want %+v", i, got, want[i])
 		}
+	}
+	legacy, err := st.QuotaSnapshots.ListCandidates(ctx, "other", "codex", 100)
+	if err != nil || len(legacy) != 1 || legacy[0].SourceObservationID != "other" {
+		t.Fatalf("legacy-only account: got %+v, err %v", legacy, err)
 	}
 	// Fail if the indexed reader checks lifecycle eligibility beyond the
 	// newest eight eligible polls. The deferred reader must visit this row.

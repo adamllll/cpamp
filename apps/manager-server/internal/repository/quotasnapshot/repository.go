@@ -664,8 +664,12 @@ func (r *repository) listCandidates(
 	filter := strings.Join(where, "\n\t\t\tand ")
 	if strings.TrimSpace(provider) == "codex" {
 		var ready bool
+		// Before legacy backfill creates a window, seeking IDs would just
+		// materialize the entire history and read it again.
 		err := r.db.QueryRowContext(ctx, `select exists(select 1 from sqlite_master
-			where type = 'index' and tbl_name = 'account_quota_snapshots' and name = ?)`, CandidateIndexName).Scan(&ready)
+			where type = 'index' and tbl_name = 'account_quota_snapshots' and name = ?)
+			and exists(select 1 from account_quota_windows where account_key = ? and provider = 'codex')`,
+			CandidateIndexName, strings.TrimSpace(accountKey)).Scan(&ready)
 		if err != nil {
 			return nil, err
 		}
