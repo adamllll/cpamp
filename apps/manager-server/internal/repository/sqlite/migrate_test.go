@@ -1079,6 +1079,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
+		"idx_quota_snapshots_codex_candidates",
 		"idx_quota_snapshots_latest",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",
@@ -1118,6 +1119,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		t.Fatalf("iterate account quota snapshot indexes: %v", err)
 	}
 	for _, name := range []string{
+		"idx_quota_snapshots_codex_candidates",
 		"idx_quota_snapshots_latest",
 		"idx_quota_snapshots_observation",
 		"idx_quota_snapshots_window_cycle",

@@ -580,6 +580,44 @@ func (r *repository) ListCandidatesBounded(
 	return r.listCandidates(ctx, accountKey, provider, minObservedMS, maxObservedMS, limit)
 }
 
+// CandidateIndexName is registered with derived maintenance. Existing databases
+// keep the general reader until the index has been prepared.
+const CandidateIndexName = "idx_quota_snapshots_codex_candidates"
+
+// Walk distinct (window, source) pairs by seeking past the previous pair.
+// Separate source and window seeks avoid walking all the rows in a window.
+// Legacy rows without a window ID still need the original model-scope ranking.
+const codexCandidateIDs = `with recursive heads(id) as (
+	select (select id from account_quota_snapshots indexed by ` + CandidateIndexName + `
+		where account_key = ?1 and provider = 'codex' and logical_window_id is not null
+		order by logical_window_id, source limit 1)
+	union all
+	select coalesce(
+		(select id from account_quota_snapshots indexed by ` + CandidateIndexName + `
+			where account_key = ?1 and provider = 'codex'
+				and logical_window_id = h.logical_window_id and source > h.source
+			order by source limit 1),
+		(select id from account_quota_snapshots indexed by ` + CandidateIndexName + `
+			where account_key = ?1 and provider = 'codex' and logical_window_id > h.logical_window_id
+			order by logical_window_id, source limit 1)
+	)
+	from heads cross join account_quota_snapshots h on h.id = heads.id
+)
+select candidate.id from heads
+cross join account_quota_snapshots h on h.id = heads.id
+cross join account_quota_snapshots candidate
+where candidate.id in (
+	select s.id from account_quota_snapshots s indexed by ` + CandidateIndexName + `
+	left join account_quota_observations observation on observation.id = s.observation_id
+	where s.provider = 'codex' and s.logical_window_id = h.logical_window_id and s.source = h.source
+		and %s
+	order by s.observed_at_ms desc, s.id desc limit ?3
+)
+union all
+select s.id from account_quota_snapshots s indexed by ` + CandidateIndexName + `
+where s.provider = 'codex' and s.logical_window_id is null and s.observation_id is null
+	and s.account_key = ?1`
+
 func (r *repository) listCandidates(
 	ctx context.Context,
 	accountKey, provider string,
@@ -593,8 +631,8 @@ func (r *repository) listCandidates(
 		return []model.AccountQuotaSnapshot{}, nil
 	}
 	where := []string{
-		`s.account_key = ?`,
-		`s.provider = ?`,
+		`s.account_key = ?1`,
+		`s.provider = ?2`,
 		excludeLegacyCodexWorkspaceSnapshotSQL("s"),
 		`(s.observation_id is null or (s.logical_window_id is not null and observation.lifecycle_applied = 1))`,
 		`not (
@@ -613,16 +651,32 @@ func (r *repository) listCandidates(
 			)
 		)`,
 	}
-	args := []any{strings.TrimSpace(accountKey), strings.TrimSpace(provider)}
+	args := []any{strings.TrimSpace(accountKey), strings.TrimSpace(provider), candidateRowsPerSource, limit}
 	if minObservedMS != nil {
-		where = append(where, `s.observed_at_ms >= ?`)
 		args = append(args, *minObservedMS)
+		where = append(where, fmt.Sprintf("s.observed_at_ms >= ?%d", len(args)))
 	}
 	if maxObservedMS != nil {
-		where = append(where, `s.observed_at_ms <= ?`)
 		args = append(args, *maxObservedMS)
+		where = append(where, fmt.Sprintf("s.observed_at_ms <= ?%d", len(args)))
 	}
-	args = append(args, candidateRowsPerSource, limit)
+	table := "account_quota_snapshots s"
+	filter := strings.Join(where, "\n\t\t\tand ")
+	if strings.TrimSpace(provider) == "codex" {
+		var ready bool
+		err := r.db.QueryRowContext(ctx, `select exists(select 1 from sqlite_master
+			where type = 'index' and tbl_name = 'account_quota_snapshots' and name = ?)`, CandidateIndexName).Scan(&ready)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			// Filter before the per-source cutoff. Recheck the full predicate
+			// for legacy rows and keep the shared ranking and final limit.
+			// Force rowid lookups instead of scanning the entire account index.
+			table += " not indexed"
+			filter = "s.id in (" + fmt.Sprintf(codexCandidateIDs, filter) + ") and " + filter
+		}
+	}
 	rows, err := r.db.QueryContext(ctx, `with ranked as (
 	select
 		s.id, coalesce(s.observation_id, 0) as observation_id,
@@ -653,9 +707,9 @@ func (r *repository) listCandidates(
 				else 0 end
 			order by s.observed_at_ms desc, s.id desc
 		) as source_rank
-		from account_quota_snapshots s
+		from `+table+`
 		left join account_quota_observations observation on observation.id = s.observation_id
-		where `+strings.Join(where, "\n\t\t\tand ")+`
+		where `+filter+`
 	)
 	select
 		ranked.id, ranked.observation_id, ranked.logical_window_id,
@@ -670,10 +724,10 @@ func (r *repository) listCandidates(
 		ranked.reset_credits_json, ranked.plan_type, ranked.window_label, ranked.description, ranked.created_at_ms
 	from ranked
 	left join account_quota_windows window on window.id = ranked.logical_window_id
-	where ranked.source_rank <= ?
+	where ranked.source_rank <= ?3
 	order by case when ranked.observation_id = 0 then 0 else case coalesce(window.availability, 'inactive') when 'active' then 0 when 'pending_absent' then 1 else 2 end end,
 		ranked.source_rank, ranked.observed_at_ms desc, ranked.id desc
-	limit ?`, args...)
+	limit ?4`, args...)
 	if err != nil {
 		return nil, err
 	}

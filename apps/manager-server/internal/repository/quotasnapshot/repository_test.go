@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -82,6 +83,81 @@ func TestListCandidatesKeepsLatestEvidenceForEveryActiveWindow(t *testing.T) {
 	}
 	if len(windows) != windowCount {
 		t.Fatalf("candidate windows = %d, want %d", len(windows), windowCount)
+	}
+}
+
+func TestCodexCandidateSeeksMatchDeferredReader(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	db := st.SQLDB()
+	for i := range 24 {
+		insertRepoQuotaObservation(t, st, "account", "codex", fmt.Sprint(i), "codex:rate-limits",
+			"partial", int64(1000+i), i < 21, []model.AccountQuotaSnapshot{{
+				ProviderWindowID: "weekly", WindowKind: "weekly", WindowMode: "fixed",
+				ModelScopeKind: "all", BoundaryAccuracy: "unknown",
+			}}, nil)
+	}
+	if _, err := db.Exec(`update account_quota_snapshots set observed_at_ms = 1020 where observed_at_ms > 1018`); err != nil {
+		t.Fatal(err)
+	}
+	seedLegacySnapshot(t, db, "account", "codex", "legacy", "weekly", "api_query", "old", 1005)
+	seedLegacySnapshot(t, db, "other", "codex", "weekly", "weekly", "api_query", "other", 1030)
+	for i, source := range []string{"inspection", "response_header"} {
+		insertRepoQuotaObservation(t, st, "account", "codex", source, "codex:rate-limits",
+			"partial", int64(1030+i), true, []model.AccountQuotaSnapshot{{
+				ProviderWindowID: "weekly", WindowKind: "weekly", WindowMode: "fixed",
+				ModelScopeKind: "all", BoundaryAccuracy: "unknown", Source: source,
+			}, {
+				ProviderWindowID: "daily", WindowKind: "daily", WindowMode: "fixed",
+				ModelScopeKind: "all", BoundaryAccuracy: "unknown", Source: source,
+			}}, nil)
+	}
+	read := func() [][]model.AccountQuotaSnapshot {
+		t.Helper()
+		var result [][]model.AccountQuotaSnapshot
+		for _, bounds := range []struct {
+			min, max *int64
+			limit    int
+		}{
+			{nil, nil, 100}, {nil, nil, 3}, {nil, new(int64(1010)), 100},
+			{new(int64(1020)), new(int64(1020)), 100},
+			{new(int64(1018)), nil, 100}, {new(int64(1004)), new(int64(1007)), 100},
+		} {
+			rows, err := st.QuotaSnapshots.ListCandidatesBounded(ctx, "account", "codex", bounds.min, bounds.max, bounds.limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result = append(result, rows)
+		}
+		return result
+	}
+	want := read()
+	if len(want[0]) != 13 {
+		t.Fatalf("expected eight polls, four other readings and one legacy row, got %d", len(want[0]))
+	}
+	if err := sqliterepo.PrepareSingleDerivedIndex(ctx, db, quotasnapshot.CandidateIndexName); err != nil {
+		t.Fatal(err)
+	}
+	for i, got := range read() {
+		if !reflect.DeepEqual(got, want[i]) {
+			t.Fatalf("case %d: indexed candidates differ from deferred reader: got %+v, want %+v", i, got, want[i])
+		}
+	}
+	// Fail if the indexed reader checks lifecycle eligibility beyond the
+	// newest eight eligible polls. The deferred reader must visit this row.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`create temp view account_quota_observations as
+		select id, case when observed_at_ms = 1000 then json_extract('invalid', '$')
+			else lifecycle_applied end as lifecycle_applied
+		from main.account_quota_observations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.QuotaSnapshots.ListCandidates(ctx, "account", "codex", 100); err != nil {
+		t.Fatalf("read discarded history: %v", err)
 	}
 }
 
